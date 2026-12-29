@@ -540,6 +540,8 @@ jobs:
             # drivers/kernelsu dibaca. Dibaca duluan di sini supaya injeksi pasti selesai
             # sebelum fs/ dikompilasi.
             echo "::group::KSU: pre-trigger Kbuild"
+            # flask.h (SELinux) harus digenerate sebelum KSU dikompilasi
+            "${MK[@]}" security/selinux/
             "${MK[@]}" drivers/kernelsu/
             echo "::endgroup::"
           fi
