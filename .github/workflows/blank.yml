@@ -21,26 +21,12 @@ on:
       kcflags:
         description: Flag compiler tambahan (kosongkan kalau build error)
         default: "-O3"
-      kpm:
-        description: Aktifkan KPM (Kernel Patch Module) di zip KSUN
-        type: boolean
-        default: true
       gpu_oc:
-        description: "GPU OC dalam MHz, pisahkan koma; format freq atau freq:vlvl (vlvl per step; tanpa vlvl pakai gpu_vlvl). Kosongkan = mati"
-        default: "775:384,750:352,725:320,700:320"
+        description: GPU OC dalam MHz, pisahkan koma (kosongkan = mati, pakai bawaan NGK)
+        default: "725,700"
       gpu_vlvl:
-        description: Vote level voltase GX default untuk step OC yang tidak punya vlvl sendiri (320 = NOM_L1)
+        description: Vote level voltase GX untuk level OC (320 = NOM_L1, sama seperti stock 670)
         default: "320"
-      gpu_boost:
-        description: "adrenoboost bawaan GPU 0-3 (naik = GPU lebih cepat ramp-up, lebih panas/boros; 0 = stock NGK; kosongkan = tidak diubah)"
-        default: "2"
-
-permissions:
-  contents: read
-
-concurrency:
-  group: lnrkernel-${{ github.ref }}
-  cancel-in-progress: true
 
 env:
   # Identitas di /proc/version:
@@ -49,7 +35,6 @@ env:
   KBUILD_BUILD_HOST: LNRKernel
   CCACHE_DIR: ${{ github.workspace }}/.ccache
   CCACHE_MAXSIZE: 2G
-  CCACHE_COMPRESS: "true"
   # ganti string ini kalau toolchain diganti, supaya cache lama tidak terpakai
   CCACHE_COMPILERCHECK: "string:proton-clang"
   CCACHE_SLOPPINESS: include_file_mtime,include_file_ctime,time_macros
@@ -70,12 +55,12 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bc bison flex libssl-dev libelf-dev zip ccache \
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev zip ccache \
             gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
 
       - name: Cache toolchain
         id: clang_cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/lnr-clang
           key: lnr-proton-clang-v1
@@ -89,8 +74,8 @@ jobs:
       - name: Toolchain PATH
         run: echo "$HOME/lnr-clang/bin" >> "$GITHUB_PATH"
 
-      - name: Restore ccache
-        uses: actions/cache/restore@v4
+      - name: Cache ccache
+        uses: actions/cache@v5
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-${{ matrix.variant }}-${{ github.run_id }}
@@ -120,25 +105,6 @@ jobs:
           CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y
           # CONFIG_CC_OPTIMIZE_FOR_SIZE is not set
           # CONFIG_DEBUG_INFO is not set
-          # --- LNRKernel: tweak performa ---
-          # governor bawaan: schedutil (bukan performance)
-          CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y
-          # CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE is not set
-          # I/O scheduler blk-mq untuk UFS (pilih lewat sysfs)
-          CONFIG_MQ_IOSCHED_DEADLINE=y
-          CONFIG_MQ_IOSCHED_KYBER=y
-          CONFIG_IOSCHED_BFQ=y
-          # TCP BBR + fq
-          CONFIG_NET_SCH_FQ=y
-          CONFIG_TCP_CONG_BBR=y
-          # CONFIG_DEFAULT_WESTWOOD is not set
-          CONFIG_DEFAULT_BBR=y
-          CONFIG_DEFAULT_TCP_CONG="bbr"
-          # kurangi overhead
-          # CONFIG_PM_DEBUG is not set
-          # CONFIG_SCHED_AUTOGROUP is not set
-          # CONFIG_STACKPROTECTOR is not set
-          # CONFIG_HARDENED_USERCOPY is not set
           EOF
 
       - name: Bersihkan KSU bawaan NGK
@@ -180,8 +146,8 @@ jobs:
           #!/usr/bin/env python3
           """LNR GPU OC untuk NGK (alioth / Adreno 650).
 
-          Pakai:  python3 lnr-gpu-oc.py <kernel_dir> <freq[:vlvl],freq[:vlvl],...> [vlvl_default]
-          Contoh: python3 lnr-gpu-oc.py work/kernel 775:384,750:352,725,700 320
+          Pakai:  python3 lnr-gpu-oc.py <kernel_dir> <freq_mhz,freq_mhz,...> [vlvl]
+          Contoh: python3 lnr-gpu-oc.py work/kernel 725,700 320
 
           Yang dilakukan:
             1. Tambah OPP + power level baru di atas 682 MHz pada tiap speed-bin yang
@@ -264,13 +230,8 @@ jobs:
               if len(sys.argv) < 3:
                   die(__doc__)
               root = pathlib.Path(sys.argv[1])
+              mhz = sorted({int(x) for x in sys.argv[2].replace(" ", "").split(",") if x}, reverse=True)
               vlvl = int(sys.argv[3]) if len(sys.argv) > 3 else 320
-              vmap = {}
-              for tok in sys.argv[2].replace(" ", "").split(","):
-                  if tok:
-                      fq, _, vv = tok.partition(":")
-                      vmap[int(fq)] = int(vv) if vv else vlvl
-              mhz = sorted(vmap, reverse=True)
               if not mhz:
                   print("[LNR-GPU-OC] daftar frekuensi kosong, dilewati")
                   return
@@ -290,7 +251,7 @@ jobs:
               if not m:
                   die("gpu_opp_table_v2 tidak ketemu")
               opp = "".join(
-                  "\n\t\topp-%d {\n\t\t\topp-hz = /bits/ 64 <%d>;\n\t\t\topp-microvolt = <%d>;\n\t\t};\n" % (hz, hz, vmap[hz // 1_000_000])
+                  "\n\t\topp-%d {\n\t\t\topp-hz = /bits/ 64 <%d>;\n\t\t\topp-microvolt = <%d>;\n\t\t};\n" % (hz, hz, vlvl)
                   for hz in freqs
               )
               # properti (compatible) harus tetap di atas sub-node, jadi sisipkan setelahnya
@@ -316,8 +277,8 @@ jobs:
               if not patched:
                   die("tidak ada speed-bin dengan level teratas 682 MHz")
               f.write_text(s)
-              print("[LNR-GPU-OC] OC %s | speed-bin dipatch: %s | dilewati: %s"
-                    % (",".join("%d@%d" % (f, vmap[f]) for f in mhz), ",".join(patched), ",".join(skipped) or "-"))
+              print("[LNR-GPU-OC] OC %s MHz @vlvl %d | speed-bin dipatch: %s | dilewati: %s"
+                    % (",".join(map(str, mhz)), vlvl, ",".join(patched), ",".join(skipped) or "-"))
 
               # 3) batas jumlah level KGSL
               h = root / PWRH
@@ -336,31 +297,14 @@ jobs:
           PY
           python3 "$W/lnr-gpu-oc.py" "$W/kernel" "$GPU_OC" "${GPU_VLVL:-320}"
 
-      - name: GPU boost (adrenoboost bawaan)
-        if: inputs.gpu_boost != ''
-        env:
-          GPU_BOOST: ${{ inputs.gpu_boost }}
-        run: |
-          set -euo pipefail
-          case "$GPU_BOOST" in 0|1|2|3) ;; *) echo "::error::gpu_boost harus 0-3"; exit 1;; esac
-          F="$W/kernel/drivers/devfreq/governor_msm_adreno_tz.c"
-          grep -q '^static unsigned int adrenoboost = 0;$' "$F" || { echo "::error::deklarasi adrenoboost tidak ketemu di governor_msm_adreno_tz.c"; exit 1; }
-          sed -i "s|^static unsigned int adrenoboost = 0;\$|static unsigned int adrenoboost = $GPU_BOOST;|" "$F"
-          grep -n '^static unsigned int adrenoboost' "$F"
-          echo "[LNR] adrenoboost bawaan = $GPU_BOOST (ubah saat runtime: /sys/class/kgsl/kgsl-3d0/devfreq/adrenoboost)"
-
       - name: Integrasi KernelSU Next (manual hook)
         if: matrix.variant == 'ksu'
         env:
           KSU_REF: ${{ inputs.ksu_ref }}
-          KPM: ${{ inputs.kpm }}
         run: |
           set -euo pipefail
-          mkdir -p "$W/KernelSU-Next"
-          git -C "$W/KernelSU-Next" init -q
-          git -C "$W/KernelSU-Next" remote add origin https://github.com/KernelSU-Next/KernelSU-Next
-          git -C "$W/KernelSU-Next" fetch -q --depth=1 origin "${KSU_REF:-legacy}"
-          git -C "$W/KernelSU-Next" checkout -q FETCH_HEAD
+          git clone -b legacy https://github.com/KernelSU-Next/KernelSU-Next "$W/KernelSU-Next"
+          git -C "$W/KernelSU-Next" checkout "${KSU_REF:-legacy}"
           git -C "$W/KernelSU-Next" log -1 --format='KernelSU Next: %h %s'
 
           cd "$W/kernel"
@@ -373,25 +317,13 @@ jobs:
           CONFIG_LOCALVERSION="-LNRKernel-KSUN"
           CONFIG_KSU=y
           CONFIG_KSU_MANUAL_HOOK=y
+          CONFIG_DEBUG_KERNEL=y
+          CONFIG_KALLSYMS=y
+          CONFIG_KALLSYMS_ALL=y
           # CONFIG_KSU_KPROBES_HOOK is not set
           # CONFIG_KSU_SYSCALL_TABLE_HOOK is not set
           CONFIG_OVERLAY_FS=y
           EOF
-
-          # KPM: wajib KALLSYMS (+ALL). CONFIG_KPM=y hanya kalau ref KSUN ini punya symbol-nya.
-          if [ "${KPM:-true}" = true ]; then
-            {
-              echo '# --- LNRKernel: KPM ---'
-              echo 'CONFIG_KALLSYMS=y'
-              echo 'CONFIG_KALLSYMS_ALL=y'
-            } >> arch/arm64/configs/nogravity-alioth_defconfig
-            if grep -qE '^config KPM' drivers/kernelsu/Kconfig; then
-              echo 'CONFIG_KPM=y' >> arch/arm64/configs/nogravity-alioth_defconfig
-              echo "[LNR] KPM: CONFIG_KPM=y"
-            else
-              echo "::notice::ref KSUN ini tidak punya CONFIG_KPM; KALLSYMS saja. Load .kpm lewat modul KPatch-Next."
-            fi
-          fi
 
           # Pasang hook manual KernelSU Next ke source kernel (4.19 non-GKI).
           # Sengaja gagal keras kalau bentuk source tidak cocok, supaya tidak
@@ -599,19 +531,8 @@ jobs:
           echo "::group::Defconfig"
           "${MK[@]}" nogravity-alioth_defconfig
           cfg() { grep -q "^$1\$" out/.config || { echo "::error::$1 tidak masuk .config (symbol Kconfig berubah?)"; exit 1; }; }
-          if [ "$VARIANT" = ksu ]; then cfg CONFIG_KSU=y; cfg CONFIG_KSU_MANUAL_HOOK=y; fi
-          if [ "$VARIANT" = ksu ] && grep -q '^CONFIG_KALLSYMS_ALL=y' arch/arm64/configs/nogravity-alioth_defconfig; then
-            cfg CONFIG_KALLSYMS=y; cfg CONFIG_KALLSYMS_ALL=y
-          fi
-          if [ "$VARIANT" = ksu ] && grep -q '^CONFIG_KPM=y' arch/arm64/configs/nogravity-alioth_defconfig; then cfg CONFIG_KPM=y; fi
-          grep -E '^CONFIG_(LOCALVERSION|LTO_CLANG|THINLTO|CFI_CLANG|SHADOW_CALL_STACK|KSU|KPM|KALLSYMS)' out/.config || true
-          for t in CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y CONFIG_MQ_IOSCHED_DEADLINE=y CONFIG_MQ_IOSCHED_KYBER=y \
-                   CONFIG_IOSCHED_BFQ=y CONFIG_NET_SCH_FQ=y CONFIG_TCP_CONG_BBR=y CONFIG_DEFAULT_BBR=y; do
-            grep -q "^$t\$" out/.config || echo "::warning::tweak $t tidak masuk .config"
-          done
-          for t in CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE CONFIG_PM_DEBUG CONFIG_SCHED_AUTOGROUP CONFIG_STACKPROTECTOR CONFIG_HARDENED_USERCOPY; do
-            ! grep -q "^$t=y\$" out/.config || echo "::warning::$t masih aktif di .config"
-          done
+          if [ "$VARIANT" = ksu ]; then cfg CONFIG_KSU=y; cfg CONFIG_KSU_MANUAL_HOOK=y; cfg CONFIG_KALLSYMS_ALL=y; fi
+          grep -E '^CONFIG_(LOCALVERSION|LTO_CLANG|THINLTO|CFI_CLANG|SHADOW_CALL_STACK|KSU)' out/.config || true
           echo "::endgroup::"
 
           if [ "$VARIANT" = ksu ]; then
@@ -656,29 +577,12 @@ jobs:
           fi
           ccache -s
 
-      - name: Save ccache
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: ccache-${{ matrix.variant }}-${{ github.run_id }}
-
-      - name: Upload log build (kalau gagal)
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: log-${{ matrix.variant }}
-          path: work/build.log
-          retention-days: 3
-          if-no-files-found: ignore
-
       - name: Upload hasil build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: out-${{ matrix.variant }}
           path: dist/*
           retention-days: 1
-          compression-level: 0
           if-no-files-found: error
 
   package:
@@ -688,7 +592,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Download hasil build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           pattern: out-*
           path: images
@@ -805,7 +709,7 @@ jobs:
             cp extra/dtbo-aosp.img "$z/dtbo/aosp.img"
             if [ -s extra/dtbo-miui.img ]; then cp extra/dtbo-miui.img "$z/dtbo/miui.img"; fi
             sed -e "s/@VARIANT@/$1/" -e "s/@KSTR@/$3/g" anykernel.tpl > "$z/anykernel.sh"
-            (cd "$z" && zip -r9q "$GITHUB_WORKSPACE/LNRKernel-$DATE-$2.zip" . -x '.git*' 'README.md' '*placeholder')
+            (cd "$z" && zip -r9 "$GITHUB_WORKSPACE/LNRKernel-$DATE-$2.zip" . -x '.git*' 'README.md' '*placeholder')
           }
           mkzip stock nonksu "LNRKernel (non-KSU)"
           if [ -s images/out-ksu/Image.gz ]; then
@@ -816,10 +720,9 @@ jobs:
           ls -lh LNRKernel-*.zip
 
       - name: Upload zip
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: LNRKernel
           path: |
             LNRKernel-*.zip
             extra/dtbo-*.img
-          compression-level: 0
